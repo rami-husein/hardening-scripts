@@ -19,6 +19,7 @@ Create a folder only when there is something to put in it.
 | Path | What it does |
 | --- | --- |
 | [apps/firefox](apps/firefox) | Interactive Firefox privacy/security hardening via `user.js` |
+| [apps/obsidian](apps/obsidian) | Interactive sandbox hardening for the Obsidian Flatpak via Flatpak overrides |
 
 ## Conventions for every script
 
