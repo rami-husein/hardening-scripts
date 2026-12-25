@@ -40,6 +40,7 @@ APP_ID = "md.obsidian.Obsidian"
 CTX, BUS = "Context", "Session Bus Policy"
 PORTAL_PREFIX = "/run/flatpak/doc/"
 PLUGINS_DISABLED_SUFFIX = ".harden-disabled"
+ABSENT = "\u0000absent"  # json_edits marker: key did not exist before
 
 
 @dataclass
@@ -53,7 +54,7 @@ class Item:
     # flatpak settings: (group, key, value). Context lists: key=filesystems/sockets/shared,
     # value=one token. Bus policy: key=bus name, value=policy.
     settings: list = field(default_factory=list)
-    kind: str = "flatpak"  # flatpak | vaultgrant | portal | plugins | coreplugins
+    kind: str = "flatpak"  # flatpak | vaultgrant | portal | plugins | coreplugins | localtrash
 
 
 I = Item
@@ -137,6 +138,12 @@ ITEMS = [
       "Switches off Sync, Publish and Web viewer in each vault's core-plugins.json (only "
       "the ones currently on).",
       "Obsidian Sync/Publish and the built-in web browser pane stop working.", False, [], "coreplugins"),
+    I("local-trash", "Inside your vaults", "Delete files to the vault's own .trash folder",
+      "With home blocked, Obsidian can't reach the system trash (~/.local/share/Trash), so deleting a "
+      "file or folder fails. This sets 'Deleted files' to 'Move to Obsidian trash', which keeps "
+      "deleted notes in a .trash folder inside the vault. Needed whenever 'Block access to your home "
+      "folder' is on.",
+      "Deleted notes sit in <vault>/.trash until you empty it yourself.", True, [], "localtrash"),
 ]
 ITEM_BY_ID = {i.id: i for i in ITEMS}
 
@@ -353,6 +360,9 @@ def status(it, kf, vaults, app):
         on = sum(len(plugins_enabled(v)) for v in vaults)
         gone = any((v / (".obsidian/community-plugins.json" + PLUGINS_DISABLED_SUFFIX)).exists() for v in vaults)
         return "ALREADY APPLIED" if gone and not on else f"not applied ({on} community plugin(s) enabled)"
+    if it.kind == "localtrash":
+        bad = [v for v in vaults if read_app(v).get("trashOption") != "local"]
+        return "ALREADY APPLIED" if not bad else f"not applied ({len(bad)} vault(s) use the system trash)"
     if it.kind == "coreplugins":
         on = [k for v in vaults for k in NET_CORE if read_core(v).get(k) is True]
         return "ALREADY APPLIED" if not on else f"not applied (on: {', '.join(sorted(set(on)))})"
@@ -360,6 +370,13 @@ def status(it, kf, vaults, app):
     if not s:
         return "no vault folder known yet"
     return "ALREADY APPLIED" if all(has(kf, x) for x in s) else "not applied"
+
+
+def read_app(vault: Path):
+    try:
+        return json.loads((vault / ".obsidian/app.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
 
 
 def read_core(vault: Path):
@@ -384,14 +401,17 @@ def undo_previous(app, st, kf, dry):
             n += 1
         elif d.exists():
             print(f"  note: {s.name} was recreated; leaving {d} alone")
-    for path, key, old in st.get("json_edits", []):
+    for path, key, old, *_ in st.get("json_edits", []):
         p = Path(path)
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         if not dry:
-            data[key] = old
+            if old == ABSENT:
+                data.pop(key, None)
+            else:
+                data[key] = old
             p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         n += 1
     return n
@@ -422,7 +442,12 @@ def apply(app, chosen, vaults, dry):
             for v in vaults:
                 for k in NET_CORE:
                     if read_core(v).get(k) is True:
-                        new["json_edits"].append([str(v / ".obsidian/core-plugins.json"), k, True])
+                        new["json_edits"].append([str(v / ".obsidian/core-plugins.json"), k, True, False])
+        elif it.kind == "localtrash":
+            for v in vaults:
+                cur = read_app(v).get("trashOption", ABSENT)
+                if cur != "local":
+                    new["json_edits"].append([str(v / ".obsidian/app.json"), "trashOption", cur, "local"])
 
     after = kf_dump(kf)
     if before != after:
@@ -439,8 +464,8 @@ def apply(app, chosen, vaults, dry):
     if dry:
         for s, d in new["renames"]:
             print(f"  [dry-run] would rename {s} -> {Path(d).name}")
-        for p, k, _ in new["json_edits"]:
-            print(f"  [dry-run] would set {k}=false in {p}")
+        for p, k, _, val in new["json_edits"]:
+            print(f"  [dry-run] would set {k}={json.dumps(val)} in {p}")
         if any(i.kind == "portal" for i in chosen):
             print(f"  [dry-run] would reset {len(portal_grants(app))} file-picker grant(s)")
         return
@@ -458,12 +483,12 @@ def apply(app, chosen, vaults, dry):
         backup(Path(s))
         Path(s).rename(d)
         print(f"  renamed {s} -> {Path(d).name}")
-    for p, k, old in new["json_edits"]:
+    for p, k, old, val in new["json_edits"]:
         backup(Path(p))
         data = json.loads(Path(p).read_text(encoding="utf-8"))
-        data[k] = False
+        data[k] = val
         Path(p).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print(f"  set {k}=false in {p}")
+        print(f"  set {k}={json.dumps(val)} in {p}")
     if any(i.kind == "portal" for i in chosen):
         grants = portal_grants(app)
         if grants:
@@ -520,6 +545,8 @@ def describe(it, vaults):
         return ["flatpak permission-reset " + APP_ID]
     if it.kind == "plugins":
         return [".obsidian/community-plugins.json -> community-plugins.json" + PLUGINS_DISABLED_SUFFIX]
+    if it.kind == "localtrash":
+        return ['app.json: trashOption = "local"']
     if it.kind == "coreplugins":
         return [f"core-plugins.json: {k} = false" for k in NET_CORE]
     return [f"[{g}] {k} {'=' if g == BUS else '+='} {v}" for g, k, v in it.settings]
@@ -670,7 +697,7 @@ def main():
         print(f"  + {it.title}")
     print("Vaults: " + (", ".join(str(v) for v in vaults) or "none"))
 
-    vault_level = any(i.kind in ("plugins", "coreplugins") for i in chosen) or \
+    vault_level = any(i.kind in ("plugins", "coreplugins", "localtrash") for i in chosen) or \
         bool(load_state(app).get("renames") or load_state(app).get("json_edits"))
     if vault_level and is_running(app) and not (a.force or a.dry_run):
         die("Obsidian is running and vault files would change. Close it first, or use --force.")
